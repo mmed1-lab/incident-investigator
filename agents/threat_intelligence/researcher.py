@@ -1,12 +1,11 @@
 import ipaddress
 import json
+import logging
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_tavily import TavilySearch
 
 from agents.threat_intelligence.schemas import (
-    ThreatSearchQuery,
-    ThreatFinding,
     ThreatIntelligenceReport,
     ThreatSearchPlan
 )
@@ -16,112 +15,191 @@ from agents.threat_intelligence.prompts import (
     FINDINGS_ANALYSIS_PROMPT,
 )
 
+logger = logging.getLogger(__name__)
 
-def is_researchable_ip(value: str) -> bool:
+
+def is_public_ip(value: str) -> bool:
     """
-    Prevent searches for private, reserved or special-use IP addresses.
+    Return True only if value is a globally routable IP address.
+    Non-IP indicators are not filtered by this function.
     """
     try:
-        ip = ipaddress.ip_address(value)
+        ip = ipaddress.ip_address(value.strip())
         return ip.is_global
     except ValueError:
+        return False
+
+
+def is_ip_indicator(value: str) -> bool:
+    """Check whether the indicator is an IP address."""
+    try:
+        ipaddress.ip_address(value.strip())
         return True
+    except ValueError:
+        return False
 
 
 def create_threat_researcher(llm):
 
+    # Tavily web search tool
     tavily = TavilySearch(
         max_results=5,
         topic="general",
-        search_depth="basic",
-        include_answer=False,
+        search_depth="advanced",
+        include_answer=True,
         include_raw_content=True,
     )
 
+    # STEP 1: Generate search queries
     query_prompt = ChatPromptTemplate.from_messages([
         ("system", QUERY_GENERATION_PROMPT),
         (
             "human",
             """
-            Incident analysis:
+            Original incident data:
+            {incident_data}
 
+            Incident analysis:
             {incident_analysis}
 
-            Generate the relevant search queries.
+            Generate relevant web search queries.
             """
         ),
     ])
 
+    # STEP 2: Analyze the search results
     findings_prompt = ChatPromptTemplate.from_messages([
         ("system", FINDINGS_ANALYSIS_PROMPT),
         (
             "human",
             """
+            Original incident data:
+            {incident_data}
+
             Incident analysis:
             {incident_analysis}
 
-            Executed searches and retrieved results:
+            Executed searches and retrieved web results:
             {search_results}
 
-            Generate the threat intelligence report.
+            Analyze the retrieved information and generate
+            the threat intelligence report.
             """
         ),
     ])
 
     query_generator = (
         query_prompt
-        | llm.with_structured_output(
-            ThreatSearchPlan
-        )
+        | llm.with_structured_output(ThreatSearchPlan)
     )
 
     findings_analyzer = (
         findings_prompt
-        | llm.with_structured_output(
-            ThreatIntelligenceReport
-        )
+        | llm.with_structured_output(ThreatIntelligenceReport)
     )
 
-    def research(incident_analysis: dict):
+    def research(
+        incident_data: dict,
+        incident_analysis: dict
+    ):
 
-        # Step 1: Generate search queries
-        queries = query_generator.invoke({
+        # ----------------------------------
+        # STEP 1: Generate search queries
+        # ----------------------------------
+
+        query_plan = query_generator.invoke({
+            "incident_data": json.dumps(
+                incident_data,
+                ensure_ascii=False
+            ),
             "incident_analysis": json.dumps(
                 incident_analysis,
                 ensure_ascii=False
             )
         })
 
-        # Step 2: Execute searches
         search_results = []
 
-        for item in queries.queries:
+        # ----------------------------------
+        # STEP 2: Execute Tavily searches
+        # ----------------------------------
 
-            # Do not search reserved/private IP indicators
-            if not is_researchable_ip(item.indicator):
-                continue
+        for item in query_plan.queries:
+
+            indicator = item.indicator.strip()
+            query = item.query.strip()
+
+            # Skip IP reputation searches for non-public IPs.
+            # Do not skip searches about attack techniques.
+            if is_ip_indicator(indicator) and not is_public_ip(indicator):
+                reputation_terms = (
+                    "reputation",
+                    "malicious ip",
+                    "ip lookup",
+                    "ip blacklist",
+                    "ip address reputation",
+                    "abuseipdb",
+                    "virustotal",
+                )
+
+                if any(term in query.lower() for term in reputation_terms):
+                    logger.info(
+                        "Skipping non-public IP reputation search: %s",
+                        indicator
+                    )
+                    continue
 
             try:
+                logger.info("Executing Tavily search: %s", query)
+
                 result = tavily.invoke({
-                    "query": item.query
+                    "query": query
                 })
+
+                # Save the actual web results
+                search_results.append({
+                    "indicator": indicator,
+                    "query": query,
+                    "results": result.get("results", []),
+                    "answer": result.get("answer", "")
+                })
+
+                logger.info(
+                    "Tavily returned %d results for: %s",
+                    len(result.get("results", [])),
+                    query
+                )
+
+            except Exception:
+                logger.exception(
+                    "Tavily search failed for query: %s",
+                    query
+                )
 
                 search_results.append({
-                    "indicator": item.indicator,
-                    "query": item.query,
-                    "results": result.get("results", [])
+                    "indicator": indicator,
+                    "query": query,
+                    "results": [],
+                    "error": "External search failed."
                 })
 
-            except Exception as exc:
-                search_results.append({
-                    "indicator": item.indicator,
-                    "query": item.query,
-                    "error": str(exc),
-                    "results": []
-                })
+        # ----------------------------------
+        # STEP 3: Analyze retrieved results
+        # ----------------------------------
 
-        # Step 3: Analyze retrieved information
+        logger.info("Number of searches: %s", len(search_results))
+
+        logger.info(
+            "Total search results: %s",
+            sum(len(item.get("results", [])) for item in search_results)
+        )
+
+        logger.info("Sending search results to Gemini...")
         report = findings_analyzer.invoke({
+            "incident_data": json.dumps(
+                incident_data,
+                ensure_ascii=False
+            ),
             "incident_analysis": json.dumps(
                 incident_analysis,
                 ensure_ascii=False

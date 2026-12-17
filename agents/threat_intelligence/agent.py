@@ -12,16 +12,24 @@ def create_threat_intelligence_agent(llm):
         state: InvestigationState
     ) -> dict:
 
-        incident_analysis = state.get(
-            "incident_analysis"
-        )
+        incident_data = state.get("incident_data")
+        incident_analysis = state.get("incident_analysis")
+
+        if not incident_data:
+            raise ValueError(
+                "Incident data is required for threat research."
+            )
 
         if not incident_analysis:
             raise ValueError(
                 "Incident analysis is required before threat research."
             )
 
-        report = researcher(incident_analysis)
+        # Execute threat intelligence research
+        report = researcher(
+            incident_data,
+            incident_analysis
+        )
 
         return {
             "threat_intelligence": report.model_dump()
